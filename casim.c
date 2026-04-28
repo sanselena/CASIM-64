@@ -1,10 +1,10 @@
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
-/* --- DATA STRUCTURES --- */
 typedef struct {
-    int valid_bit;         /* 0 if empty, 1 if occupied */
-    unsigned long long tag; /* The "ID card" of the data */
+    int valid_bit;
+    unsigned long long tag;
     int lru_counter;
 } CacheLine;
 
@@ -14,76 +14,103 @@ typedef struct {
 
 typedef struct {
     CacheSet *sets;
-    int S; /* Number of sets */
-    int E; /* Associativity (lines per set) */
-    int B; /* Block size */
+    int S;
+    int E;
+    int B;
 } Cache;
 
-/* --- PHASE 2: PROOF OF LIFE LOGIC --- */
-int main() {
-    printf("\n========================================\n");
-    printf("CASIM-64: Midterm Baseline Test\n");
-    printf("========================================\n");
+int global_time = 0;
 
-    /* Define the hardware settings */
-    /* s=4 means 16 sets. b=4 means 16-byte blocks. */
-    int s = 4; 
-    int b = 4;
-    int S = 1 << s; /* Math translation: 2 to the power of 4 = 16 */
-    int E = 1;      /* Direct-mapped cache (1 line per set) */
+/* Now we take the filename from the command line! */
+int main(int argc, char *argv[]) {
+    if (argc != 2) {
+        printf("Usage: ./casim <trace_file>\n");
+        return 1;
+    }
 
-    printf("[*] Hardware configured: %d Sets, %d Line per set.\n", S, E);
+    printf("\n======================================================\n");
+    printf(" CASIM-64: Production Mode (Processing %s)\n", argv[1]);
+    printf("======================================================\n");
 
-    /* 2. Build the physical cache in memory */
+    int s = 4; /* 16 sets */
+    int b = 4; /* 16-byte blocks */
+    int S = 1 << s; 
+    int E = 2; /* 2-Way Associative */
+
     Cache myCache;
     myCache.sets = (CacheSet *)malloc(S * sizeof(CacheSet));
-    
-    /* Initialize the cache to be completely empty */
     for (int i = 0; i < S; i++) {
         myCache.sets[i].lines = (CacheLine *)malloc(E * sizeof(CacheLine));
-        myCache.sets[i].lines[0].valid_bit = 0; /* 0 means empty! */
-    }
-    printf("[*] Cache memory successfully allocated.\n");
-
-    /* 3. Let's process a fake memory address! */
-    unsigned long long fake_address = 0x1A2B; /* A random hex address */
-    printf("\n[*] CPU requested memory address: 0x%llX\n", fake_address);
-
-    /* --- THE MAGIC BITWISE MATH --- */
-    /* Get the Set Index (Where to look) */
-    unsigned long long set_index = (fake_address >> b) & ((1 << s) - 1);
-    
-    /* Get the Tag (Who we are looking for) */
-    unsigned long long tag = fake_address >> (s + b);
-
-    printf("    -> Extracted Set Index: %llu\n", set_index);
-    printf("    -> Extracted Tag: 0x%llX\n", tag);
-
-    /* 4. Check the Cache (Hit or Miss?) */
-    CacheLine *target_line = &myCache.sets[set_index].lines[0];
-
-    if (target_line->valid_bit == 1 && target_line->tag == tag) {
-        printf("\n[RESULT] CACHE HIT! The data was already there.\n");
-    } else {
-        printf("\n[RESULT] CACHE MISS! Data not found. Evicting and loading new data...\n");
-        /* Update the cache so it's a "Hit" next time */
-        target_line->valid_bit = 1;
-        target_line->tag = tag;
+        for (int j = 0; j < E; j++) {
+            myCache.sets[i].lines[j].valid_bit = 0;
+            myCache.sets[i].lines[j].lru_counter = 0;
+        }
     }
 
-    printf("========================================\n\n");
-/* --- THE SECOND VISIT --- */
-    printf("\n[*] CPU requested the EXACT SAME address again: 0x%llX\n", fake_address);
-    
-    if (target_line->valid_bit == 1 && target_line->tag == tag) {
-        printf("    [RESULT] CACHE HIT! The data was successfully stored previously.\n");
-    } else {
-        printf("    [RESULT] CACHE MISS! (Something went wrong...)\n");
+    FILE *trace_file = fopen(argv[1], "r");
+    if (trace_file == NULL) {
+        printf("Error: Could not open %s!\n", argv[1]);
+        return 1;
     }
-    /* Clean up memory */
-    for (int i = 0; i < S; i++) {
-        free(myCache.sets[i].lines);
+
+    char operation;
+    unsigned long long address;
+    int size;
+    int hits = 0, misses = 0, evictions = 0;
+
+    /* SILENT LOOP: No printf inside here so it goes lightning fast */
+    while (fscanf(trace_file, " %c %llx,%d", &operation, &address, &size) == 3) {
+        if (operation == 'I') continue;
+
+        global_time++;
+        unsigned long long set_index = (address >> b) & ((1 << s) - 1);
+        unsigned long long tag = address >> (s + b);
+
+        int hit = 0;
+        int empty_line_index = -1;
+        int lru_index = 0;
+        int min_lru = myCache.sets[set_index].lines[0].lru_counter;
+
+        for (int i = 0; i < E; i++) {
+            if (myCache.sets[set_index].lines[i].valid_bit == 1) {
+                if (myCache.sets[set_index].lines[i].tag == tag) {
+                    hit = 1;
+                    hits++;
+                    myCache.sets[set_index].lines[i].lru_counter = global_time;
+                    break;
+                }
+                if (myCache.sets[set_index].lines[i].lru_counter < min_lru) {
+                    min_lru = myCache.sets[set_index].lines[i].lru_counter;
+                    lru_index = i;
+                }
+            } else if (empty_line_index == -1) {
+                empty_line_index = i;
+            }
+        }
+
+        if (!hit) {
+            misses++;
+            if (empty_line_index != -1) {
+                myCache.sets[set_index].lines[empty_line_index].valid_bit = 1;
+                myCache.sets[set_index].lines[empty_line_index].tag = tag;
+                myCache.sets[set_index].lines[empty_line_index].lru_counter = global_time;
+            } else {
+                evictions++;
+                myCache.sets[set_index].lines[lru_index].tag = tag;
+                myCache.sets[set_index].lines[lru_index].lru_counter = global_time;
+            }
+        }
     }
+
+    fclose(trace_file);
+
+    printf("Simulation Complete! Processed %d memory operations.\n", global_time);
+    printf("Total Hits: %d\n", hits);
+    printf("Total Misses: %d\n", misses);
+    printf("Total Evictions: %d\n", evictions);
+    printf("======================================================\n\n");
+
+    for (int i = 0; i < S; i++) free(myCache.sets[i].lines);
     free(myCache.sets);
 
     return 0;
